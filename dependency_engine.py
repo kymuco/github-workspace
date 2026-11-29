@@ -1,8 +1,8 @@
 """Dependency graph core for tasks, using only the Python standard library.
 
 Task IDs are nonblank strings. Registration order is the deterministic tie
-breaker for topological sorting and readiness. State transitions and JSON
-persistence are intentionally deferred to later development stages.
+breaker for topological sorting and readiness. Lifecycle states are pending, running, completed, and failed. JSON
+persistence is intentionally deferred to a later development stage.
 """
 
 from heapq import heappop, heappush
@@ -13,15 +13,18 @@ class DependencyEngine:
 
     ``add_dependency(task_id, depends_on)`` means *task_id* cannot become
     ready until *depends_on* is completed. Invalid changes leave the graph
-    untouched. Tasks start in the ``pending`` state; the state map is reserved
-    for a future lifecycle API.
+    untouched. Tasks start in ``pending``. The only legal transitions are
+    ``pending -> running`` (if all dependencies are completed) and
+    ``running -> completed`` or ``running -> failed``. Terminal states never
+    change. A failed task blocks all pending transitive dependents without
+    introducing a fifth state.
     """
 
     STATES = frozenset({"pending", "running", "completed", "failed"})
 
     def __init__(self):
         self._dependencies = {}  # task ID -> set of prerequisite task IDs
-        self._states = {}  # task ID -> state; transitions come in stage 2
+        self._states = {}  # task ID -> one of STATES
 
     @staticmethod
     def _validate_id(task_id):
@@ -59,7 +62,9 @@ class DependencyEngine:
         """Add a prerequisite, rejecting missing IDs, duplicates and cycles.
 
         Raises KeyError for unknown tasks and ValueError for self-links,
-        duplicate edges or edges that would create a cycle.
+        duplicate edges, cycles, or modifying an already-started task.
+        Dependencies may be added only while the dependent task is pending;
+        this prevents invalidating the prerequisites of running/finished work.
         """
         self._validate_id(task_id)
         self._validate_id(depends_on)
@@ -71,6 +76,8 @@ class DependencyEngine:
             raise ValueError("a task cannot depend on itself")
         if depends_on in self._dependencies[task_id]:
             raise ValueError("dependency already exists")
+        if self._states[task_id] != "pending":
+            raise ValueError("cannot change dependencies of a non-pending task")
         if self._can_reach(depends_on, task_id):
             raise ValueError("dependency would create a cycle")
         self._dependencies[task_id].add(depends_on)
@@ -105,10 +112,12 @@ class DependencyEngine:
     def ready_tasks(self, completed=None):
         """Return pending tasks whose prerequisites are all completed.
 
-        ``completed`` is an optional iterable of registered task IDs, useful
-        before the state-transition API is introduced. A task supplied in
-        ``completed`` is not returned as ready. Once lifecycle transitions are
-        supported, internally completed tasks are also taken into account.
+        Internally completed tasks are always recognized. For compatibility
+        with the stage-1 API, ``completed`` may also provide an iterable of
+        additional registered IDs treated as completed *for this query only*.
+        It does not mutate states or authorize ``set_state`` transitions.
+        Failed ancestors still block their descendants even if explicitly
+        included in ``completed``. Results follow task registration order.
         """
         completed_ids = {
             task_id for task_id, state in self._states.items()
@@ -126,9 +135,57 @@ class DependencyEngine:
                 if task_id not in self._dependencies:
                     raise KeyError(f"unknown completed task: {task_id!r}")
                 completed_ids.add(task_id)
+        blocked = set(self.blocked_tasks())
         return [
             task_id for task_id, prerequisites in self._dependencies.items()
             if self._states[task_id] == "pending"
             and task_id not in completed_ids
+            and task_id not in blocked
             and prerequisites.issubset(completed_ids)
         ]
+
+    def get_state(self, task_id):
+        """Return a task's lifecycle state; raise KeyError for unknown IDs."""
+        self._validate_id(task_id)
+        if task_id not in self._states:
+            raise KeyError(f"unknown task: {task_id!r}")
+        return self._states[task_id]
+
+    def set_state(self, task_id, new_state):
+        """Perform one validated lifecycle transition, or raise ValueError.
+
+        Allowed: pending -> running only if ready; running -> completed/failed.
+        Repeated transitions, skipping running, reverting to pending, and all
+        changes from completed/failed are forbidden. The state is changed only
+        after every validation succeeds. No external ``completed`` overrides
+        from ``ready_tasks`` are considered when starting a task.
+        """
+        current = self.get_state(task_id)
+        if not isinstance(new_state, str):
+            raise TypeError("state must be a string")
+        if new_state not in self.STATES:
+            raise ValueError(f"unknown task state: {new_state!r}")
+        if current == "pending" and new_state == "running":
+            if task_id not in self.ready_tasks():
+                raise ValueError("task is not ready to run")
+        elif current == "running" and new_state in {"completed", "failed"}:
+            pass
+        else:
+            raise ValueError(f"invalid state transition: {current} -> {new_state}")
+        self._states[task_id] = new_state
+
+    def blocked_tasks(self):
+        """Return pending tasks blocked by any failed direct/transitive dependency.
+
+        Failure propagates through pending descendants without changing their
+        state; failed tasks themselves are terminal, not blocked. The returned
+        list is deterministic in registration order, not topological order.
+        """
+        blocked = set()
+        for task_id in self.topological_sort():
+            if self._states[task_id] != "pending":
+                continue
+            if any(self._states[dep] == "failed" or dep in blocked
+                   for dep in self._dependencies[task_id]):
+                blocked.add(task_id)
+        return [task_id for task_id in self._dependencies if task_id in blocked]
