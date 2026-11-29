@@ -486,6 +486,322 @@ class DependencyStateTests(unittest.TestCase):
         self.engine.set_state("b", "completed")
         self.assertEqual(self.engine.ready_tasks(), ["c"])
 
+class DependencyJsonTests(unittest.TestCase):
+    """Stage-3 JSON round-trip and hostile-input regression coverage."""
+
+    def setUp(self):
+        self.engine = DependencyEngine()
+
+    def register(self, *ids):
+        for task_id in ids:
+            self.engine.register_task(task_id)
+
+    def payload(self, tasks, version=1):
+        import json
+        return json.dumps({"version": version, "tasks": tasks})
+
+    def entry(self, task_id, deps=None, state="pending"):
+        return {"id": task_id, "dependencies": [] if deps is None else deps,
+                "state": state}
+
+    def assert_equivalent(self, restored):
+        self.assertEqual(restored.to_json(), self.engine.to_json())
+        self.assertEqual(restored.topological_sort(), self.engine.topological_sort())
+        self.assertEqual(restored.ready_tasks(), self.engine.ready_tasks())
+        self.assertEqual(restored.blocked_tasks(), self.engine.blocked_tasks())
+        for task_id in self.engine._dependencies:
+            self.assertEqual(restored.get_state(task_id), self.engine.get_state(task_id))
+            self.assertEqual(restored._dependencies[task_id],
+                             self.engine._dependencies[task_id])
+
+    def test_empty_graph_round_trip(self):
+        self.assertEqual(self.engine.to_json(), '{"version":1,"tasks":[]}')
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+
+    def test_single_pending_task_round_trip(self):
+        self.register("solo")
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+
+    def test_branching_forward_references_and_order(self):
+        self.register("finish", "right", "left", "root")
+        self.engine.add_dependency("finish", "left")
+        self.engine.add_dependency("finish", "right")
+        self.engine.add_dependency("right", "root")
+        self.engine.add_dependency("left", "root")
+        restored = DependencyEngine.from_json(self.engine.to_json())
+        self.assert_equivalent(restored)
+        self.assertEqual(restored.topological_sort(),
+                         ["root", "right", "left", "finish"])
+        self.assertEqual(restored._dependencies["finish"], {"left", "right"})
+        self.assertEqual(restored.to_json(), self.engine.to_json())
+
+    def test_all_four_states_round_trip(self):
+        self.register("done", "running", "failed", "pending", "after-done")
+        self.engine.add_dependency("after-done", "done")
+        for task_id in ("done", "running", "failed"):
+            self.engine.set_state(task_id, "running")
+        self.engine.set_state("done", "completed")
+        self.engine.set_state("failed", "failed")
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+        self.assertEqual(self.engine.ready_tasks(), ["pending", "after-done"])
+
+    def test_direct_and_transitive_failure_round_trip(self):
+        self.register("last", "middle", "root", "free")
+        self.engine.add_dependency("last", "middle")
+        self.engine.add_dependency("middle", "root")
+        self.engine.set_state("root", "running")
+        self.engine.set_state("root", "failed")
+        restored = DependencyEngine.from_json(self.engine.to_json())
+        self.assert_equivalent(restored)
+        self.assertEqual(restored.blocked_tasks(), ["last", "middle"])
+        self.assertEqual(restored.ready_tasks(), ["free"])
+
+    def test_completed_dependency_unlocks_after_restore(self):
+        self.register("dependent", "root")
+        self.engine.add_dependency("dependent", "root")
+        self.engine.set_state("root", "running")
+        self.engine.set_state("root", "completed")
+        restored = DependencyEngine.from_json(self.engine.to_json())
+        self.assert_equivalent(restored)
+        self.assertEqual(restored.ready_tasks(), ["dependent"])
+        restored.set_state("dependent", "running")
+        restored.set_state("dependent", "completed")
+        self.assertEqual(restored.ready_tasks(), [])
+
+    def test_running_dependent_with_completed_prerequisite(self):
+        self.register("child", "root")
+        self.engine.add_dependency("child", "root")
+        self.engine.set_state("root", "running")
+        self.engine.set_state("root", "completed")
+        self.engine.set_state("child", "running")
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+
+    def test_completed_dependent_with_completed_prerequisite(self):
+        self.register("child", "root")
+        self.engine.add_dependency("child", "root")
+        for task_id in ("root", "child"):
+            self.engine.set_state(task_id, "running")
+            self.engine.set_state(task_id, "completed")
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+
+    def test_failed_dependent_with_completed_prerequisite(self):
+        self.register("child", "root")
+        self.engine.add_dependency("child", "root")
+        self.engine.set_state("root", "running")
+        self.engine.set_state("root", "completed")
+        self.engine.set_state("child", "running")
+        self.engine.set_state("child", "failed")
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+
+    def test_deterministic_dependency_order_and_serialization(self):
+        self.register("child", "z", "a", "m")
+        for dep in ("m", "a", "z"):
+            self.engine.add_dependency("child", dep)
+        serialized = self.engine.to_json()
+        self.assertEqual(DependencyEngine.from_json(serialized).to_json(), serialized)
+        self.assertEqual(__import__("json").loads(serialized)["tasks"][0]["dependencies"],
+                         ["z", "a", "m"])
+        self.assertEqual(self.engine.to_json(), serialized)
+
+    def test_unicode_and_escaped_task_ids(self):
+        self.register('задача "A"', 'タスク\nB', 'مرحلة\\C')
+        self.engine.add_dependency('タスク\nB', 'задача "A"')
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+
+    def test_from_json_creates_independent_graph(self):
+        self.register("a")
+        restored = DependencyEngine.from_json(self.engine.to_json())
+        restored.register_task("b")
+        self.assertEqual(self.engine.topological_sort(), ["a"])
+        self.assertEqual(restored.topological_sort(), ["a", "b"])
+
+    def test_load_json_replaces_graph_and_returns_self(self):
+        self.register("old")
+        replacement = self.payload([self.entry("new")])
+        self.assertIs(self.engine.load_json(replacement), self.engine)
+        self.assertEqual(self.engine.topological_sort(), ["new"])
+        self.assertEqual(self.engine.ready_tasks(), ["new"])
+
+    def test_load_json_round_trip_replaces_states_and_blocked(self):
+        self.register("old")
+        payload = self.payload([self.entry("child", ["root"]),
+                                self.entry("root", state="failed")])
+        self.engine.load_json(payload)
+        self.assertEqual(self.engine.blocked_tasks(), ["child"])
+        self.assertEqual(self.engine.ready_tasks(), [])
+        self.assertEqual(self.engine.get_state("root"), "failed")
+
+    def test_stage_one_completed_override_survives_restore(self):
+        self.register("a", "b")
+        self.engine.add_dependency("b", "a")
+        restored = DependencyEngine.from_json(self.engine.to_json())
+        self.assertEqual(restored.ready_tasks(["a"]), ["b"])
+        self.assertEqual(restored.get_state("a"), "pending")
+
+    def test_invalid_json_syntax(self):
+        for bad in ("", "{", "not JSON", '{"version":1,', "[1,", "null garbage"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(bad)
+
+    def test_non_string_json_input_rejected(self):
+        for bad in (None, 1, {}, [], b'{}'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TypeError):
+                    DependencyEngine.from_json(bad)
+
+    def test_root_must_be_exact_object(self):
+        for bad in ('null', '[]', '42', 'true', '"hello"',
+                    '{"version":1}', '{"tasks":[]}',
+                    '{"version":1,"tasks":[],"extra":0}'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(bad)
+
+    def test_version_must_be_exact_integer_one(self):
+        for version in (0, 2, -1, True, False, 1.0, "1", None):
+            with self.subTest(version=version):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(self.payload([], version))
+
+    def test_tasks_must_be_list(self):
+        for bad in (None, {}, "task", 3, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(self.payload(bad))
+
+    def test_entry_must_be_exact_object(self):
+        for bad in (None, [], "task", 0, {}, {"id": "a"},
+                    {"id": "a", "dependencies": []},
+                    {"id": "a", "dependencies": [], "state": "pending", "x": 1}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(self.payload([bad]))
+
+    def test_task_ids_must_be_unique_nonblank_strings(self):
+        for bad in (None, 0, False, [], {}, "", " \t"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(self.payload([self.entry(bad)]))
+        with self.assertRaises(ValueError):
+            DependencyEngine.from_json(self.payload([self.entry("a"), self.entry("a")]))
+
+    def test_dependency_list_type_rejected(self):
+        for bad in (None, "a", {}, 0, True):
+            with self.subTest(bad=bad):
+                entry = self.entry("a")
+                entry["dependencies"] = bad
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(self.payload([entry]))
+
+    def test_invalid_dependency_id_types_rejected(self):
+        for bad in (None, 1, False, {}, [], "", " \n"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(self.payload([self.entry("a", [bad])]))
+
+    def test_duplicate_dependencies_rejected(self):
+        with self.assertRaises(ValueError):
+            DependencyEngine.from_json(self.payload([self.entry("a"),
+                                                      self.entry("b", ["a", "a"])]))
+
+    def test_unknown_dependency_rejected(self):
+        with self.assertRaises(ValueError):
+            DependencyEngine.from_json(self.payload([self.entry("a", ["missing"])]))
+
+    def test_self_dependency_rejected(self):
+        with self.assertRaises(ValueError):
+            DependencyEngine.from_json(self.payload([self.entry("a", ["a"])]))
+
+    def test_two_node_cycle_rejected(self):
+        with self.assertRaises(ValueError):
+            DependencyEngine.from_json(self.payload([self.entry("a", ["b"]),
+                                                      self.entry("b", ["a"])]))
+
+    def test_long_cycle_rejected(self):
+        with self.assertRaises(ValueError):
+            DependencyEngine.from_json(self.payload([self.entry("a", ["c"]),
+                                                      self.entry("b", ["a"]),
+                                                      self.entry("c", ["b"])]))
+
+    def test_invalid_states_rejected(self):
+        for state in (None, 1, False, {}, [], "", "ready", "blocked", "COMPLETED"):
+            with self.subTest(state=state):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(self.payload([self.entry("a", state=state)]))
+
+    def test_nonpending_task_requires_completed_prerequisites(self):
+        for state in ("running", "completed", "failed"):
+            for dep_state in ("pending", "running", "failed"):
+                with self.subTest(state=state, dep_state=dep_state):
+                    with self.assertRaises(ValueError):
+                        DependencyEngine.from_json(self.payload([
+                            self.entry("child", ["root"], state),
+                            self.entry("root", state=dep_state)]))
+
+    def test_pending_task_can_have_unfinished_prerequisites(self):
+        for state in ("pending", "running", "failed", "completed"):
+            with self.subTest(state=state):
+                restored = DependencyEngine.from_json(self.payload([
+                    self.entry("child", ["root"]),
+                    self.entry("root", state=state)]))
+                self.assertEqual(restored.get_state("child"), "pending")
+                self.assertEqual(restored.blocked_tasks(),
+                                 ["child"] if state == "failed" else [])
+
+    def test_duplicate_json_object_keys_rejected(self):
+        for bad in ('{"version":1,"version":1,"tasks":[]}',
+                    '{"version":1,"tasks":[{"id":"a","id":"b",'
+                    '"dependencies":[],"state":"pending"}]}'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(bad)
+
+    def test_nonstandard_json_constants_rejected(self):
+        for bad in ('{"version":NaN,"tasks":[]}',
+                    '{"version":1,"tasks":Infinity}',
+                    '{"version":1,"tasks":-Infinity}'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DependencyEngine.from_json(bad)
+
+    def test_rejected_load_is_atomic_for_every_invalid_category(self):
+        self.register("root", "child", "free")
+        self.engine.add_dependency("child", "root")
+        self.engine.set_state("root", "running")
+        self.engine.set_state("root", "failed")
+        before = self.engine.to_json()
+        invalid = (
+            "{",
+            '{"version":2,"tasks":[]}',
+            self.payload([self.entry("a"), self.entry("a")]),
+            self.payload([self.entry("a", ["unknown"])]),
+            self.payload([self.entry("a", ["b"]), self.entry("b", ["a"])]),
+            self.payload([self.entry("a", state="blocked")]),
+            self.payload([self.entry("a", ["b"], "running"), self.entry("b")]),
+        )
+        for bad in invalid:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.engine.load_json(bad)
+                self.assertEqual(self.engine.to_json(), before)
+                self.assertEqual(self.engine.blocked_tasks(), ["child"])
+                self.assertEqual(self.engine.ready_tasks(), ["free"])
+
+    def test_json_string_cannot_execute_python(self):
+        marker = "__import__('os').system('echo SHOULD_NOT_EXECUTE')"
+        with self.assertRaises(ValueError):
+            DependencyEngine.from_json(marker)
+        self.register(marker)
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+
+    def test_long_chain_round_trip(self):
+        ids = [f"task-{i}" for i in range(120)]
+        self.register(*ids)
+        for index in range(1, len(ids)):
+            self.engine.add_dependency(ids[index], ids[index - 1])
+        self.assert_equivalent(DependencyEngine.from_json(self.engine.to_json()))
+
 
 if __name__ == "__main__":
     unittest.main()

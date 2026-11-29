@@ -2,9 +2,10 @@
 
 Task IDs are nonblank strings. Registration order is the deterministic tie
 breaker for topological sorting and readiness. Lifecycle states are pending, running, completed, and failed. JSON
-persistence is intentionally deferred to a later development stage.
+persistence uses a validated, versioned JSON document.
 """
 
+import json
 from heapq import heappop, heappush
 
 
@@ -189,3 +190,109 @@ class DependencyEngine:
                    for dep in self._dependencies[task_id]):
                 blocked.add(task_id)
         return [task_id for task_id in self._dependencies if task_id in blocked]
+
+    def to_json(self):
+        """Serialize to compact, deterministic, version-1 JSON.
+
+        The document is {"version": 1, "tasks": [{"id": ..., "dependencies":
+        [...], "state": ...}, ...]}. Task order is registration order and each
+        dependency list follows that same order, not hash-set iteration order.
+        No Python objects or executable code are serialized.
+        """
+        ids = list(self._dependencies)
+        tasks = [
+            {
+                "id": task_id,
+                "dependencies": [dep for dep in ids
+                                 if dep in self._dependencies[task_id]],
+                "state": self._states[task_id],
+            }
+            for task_id in ids
+        ]
+        return json.dumps({"version": 1, "tasks": tasks},
+                          ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":"))
+
+    @classmethod
+    def from_json(cls, payload):
+        """Construct a fully validated graph from version-1 JSON.
+
+        Reject malformed JSON, duplicate object keys, unsupported versions,
+        invalid IDs/states/edges, cycles, and impossible lifecycle snapshots.
+        A running/completed/failed task must have all prerequisites completed.
+        Pending tasks may depend on unfinished or failed tasks. Parsing never
+        executes code and does not modify an existing engine.
+
+        Raises TypeError for non-string payloads, ValueError for invalid JSON
+        or schema content.
+        """
+        if not isinstance(payload, str):
+            raise TypeError("JSON payload must be a string")
+
+        def unique_keys(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError(f"duplicate JSON object key: {key!r}")
+                result[key] = value
+            return result
+
+        def invalid_constant(value):
+            raise ValueError(f"non-standard JSON constant: {value}")
+
+        data = json.loads(payload, object_pairs_hook=unique_keys,
+                          parse_constant=invalid_constant)
+        if type(data) is not dict or set(data) != {"version", "tasks"}:
+            raise ValueError("JSON root must contain exactly version and tasks")
+        if type(data["version"]) is not int or data["version"] != 1:
+            raise ValueError("unsupported dependency graph JSON version")
+        if type(data["tasks"]) is not list:
+            raise ValueError("tasks must be a list")
+
+        candidate = cls()
+        entries = data["tasks"]
+        for entry in entries:
+            if type(entry) is not dict or set(entry) != {"id", "dependencies", "state"}:
+                raise ValueError("task must contain exactly id, dependencies, state")
+            task_id = entry["id"]
+            if type(task_id) is not str or not task_id.strip():
+                raise ValueError("task ID must be a nonblank string")
+            if type(entry["dependencies"]) is not list:
+                raise ValueError("dependencies must be a list")
+            deps = entry["dependencies"]
+            if any(type(dep) is not str or not dep.strip() for dep in deps):
+                raise ValueError("dependency IDs must be nonblank strings")
+            if len(deps) != len(set(deps)):
+                raise ValueError("duplicate dependency ID")
+            if type(entry["state"]) is not str or entry["state"] not in cls.STATES:
+                raise ValueError("invalid task state")
+            if task_id in candidate._dependencies:
+                raise ValueError("duplicate task ID")
+            candidate.register_task(task_id)
+
+        # Register all IDs before edges so forward references are legal.
+        for entry in entries:
+            for prerequisite in entry["dependencies"]:
+                try:
+                    candidate.add_dependency(entry["id"], prerequisite)
+                except (KeyError, ValueError) as exc:
+                    raise ValueError("invalid task dependency") from exc
+
+        for entry in entries:
+            candidate._states[entry["id"]] = entry["state"]
+        for task_id, prerequisites in candidate._dependencies.items():
+            if candidate._states[task_id] != "pending" and any(
+                    candidate._states[dep] != "completed" for dep in prerequisites):
+                raise ValueError("non-pending task has unfinished dependency")
+        return candidate
+
+    def load_json(self, payload):
+        """Replace this graph atomically with a validated JSON snapshot.
+
+        On any error, both the current graph and its lifecycle states remain
+        untouched. Returns self for convenience.
+        """
+        candidate = type(self).from_json(payload)
+        self._dependencies = candidate._dependencies
+        self._states = candidate._states
+        return self
