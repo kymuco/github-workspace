@@ -60,12 +60,27 @@ def _reject_constant(value):
     raise ValueError("non-finite JSON number: " + value)
 
 
+def _json_values_equal(left, right):
+    """JSON equality: booleans differ from numbers; nested values are compared."""
+    if type(left) in (int, float) and type(right) in (int, float):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return (left.keys() == right.keys()
+                and all(_json_values_equal(left[key], right[key]) for key in left))
+    if type(left) is list:
+        return (len(left) == len(right)
+                and all(_json_values_equal(a, b) for a, b in zip(left, right)))
+    return left == right
+
+
 class MiniDocDB:
     """Store JSON-compatible dictionaries under persistent positive integer IDs.
 
     Every successful mutation writes the entire database to *path*. Queries
-    return detached copies. This initial stage does not provide transactions,
-    atomic file replacement, concurrent writers, queries or indexes.
+    return detached copies. Transactions, atomic file replacement, concurrent
+    writers and indexes are not yet supported.
     """
 
     def __init__(self, path):
@@ -173,3 +188,85 @@ class MiniDocDB:
     def all(self):
         """Return independent copies of all documents in insertion order."""
         return [_clone_document(doc) for doc in self._documents.values()]
+
+    def find(self, filters=None, sort_by=None, descending=False, limit=None, offset=0):
+        """Filter by top-level equality, stably sort, then paginate documents.
+
+        Missing filter fields never match. Missing sort fields appear last in
+        either direction. Present sort values must all be comparable and have
+        the same kind: number, string or boolean. Queries return deep copies.
+        """
+        if filters is not None:
+            filters = _clone_document(filters)
+        if sort_by is not None:
+            if type(sort_by) is not str:
+                raise TypeError("sort_by must be a field name string or None")
+            if not sort_by:
+                raise ValueError("sort_by must not be empty")
+        if type(descending) is not bool:
+            raise TypeError("descending must be a boolean")
+        if type(offset) is not int:
+            raise TypeError("offset must be an integer")
+        if offset < 0:
+            raise ValueError("offset must be nonnegative")
+        if limit is not None:
+            if type(limit) is not int:
+                raise TypeError("limit must be an integer or None")
+            if limit < 0:
+                raise ValueError("limit must be nonnegative")
+
+        documents = [document for document in self._documents.values()
+                     if filters is None or all(
+                         field in document and _json_values_equal(document[field], value)
+                         for field, value in filters.items())]
+        if sort_by is not None:
+            present = [doc for doc in documents if sort_by in doc]
+            missing = [doc for doc in documents if sort_by not in doc]
+
+            def kind(value):
+                if type(value) in (int, float):
+                    return "number"
+                if type(value) is str:
+                    return "string"
+                if type(value) is bool:
+                    return "boolean"
+                raise TypeError("sort values must be numbers, strings or booleans")
+
+            if present:
+                expected = kind(present[0][sort_by])
+                if any(kind(doc[sort_by]) != expected for doc in present[1:]):
+                    raise TypeError("mixed sort value types are not supported")
+                present.sort(key=lambda doc: doc[sort_by], reverse=descending)
+            documents = present + missing
+
+        selected = documents[offset:] if limit is None else documents[offset:offset + limit]
+        return [_clone_document(doc) for doc in selected]
+
+    def search(self, text, fields=None):
+        """Case-insensitive substring search over top-level string fields.
+
+        fields=None scans all string-valued fields; [] scans none. Results
+        retain insertion order and are detached from stored documents.
+        """
+        if type(text) is not str:
+            raise TypeError("search text must be a string")
+        if not text:
+            raise ValueError("search text must not be empty")
+        if fields is not None:
+            if type(fields) not in (list, tuple):
+                raise TypeError("fields must be a list or tuple of field names")
+            for field in fields:
+                if type(field) is not str:
+                    raise TypeError("search field names must be strings")
+                if not field:
+                    raise ValueError("search field names must not be empty")
+
+        needle = text.casefold()
+        matches = []
+        for document in self._documents.values():
+            values = (document.values() if fields is None
+                      else (document.get(field) for field in fields))
+            if any(type(value) is str and needle in value.casefold()
+                   for value in values):
+                matches.append(_clone_document(document))
+        return matches
