@@ -186,5 +186,84 @@ class MatrixTests(ApproximateAssertions, unittest.TestCase):
             a.rows[0][0] = 9
 
 
+class DeterminantAndInverseTests(ApproximateAssertions, unittest.TestCase):
+    def assertIdentityAlmostEqual(self, matrix, size):
+        self.assertEqual(matrix.shape, (size, size))
+        for row in range(size):
+            for col in range(size):
+                self.assertAlmostEqual(
+                    matrix.rows[row][col], float(row == col), delta=1e-9
+                )
+
+    def test_determinant_and_inverse_one_by_one(self):
+        matrix = Matrix([[2.5]])
+        self.assertAlmostEqual(matrix.determinant(), 2.5)
+        self.assertMatrixAlmostEqual(matrix.inverse(), [[0.4]])
+        self.assertIdentityAlmostEqual(matrix @ matrix.inverse(), 1)
+
+    def test_determinant_and_inverse_two_by_two(self):
+        matrix = Matrix([[4, 7], [2, 6]])
+        self.assertAlmostEqual(matrix.determinant(), 10)
+        self.assertMatrixAlmostEqual(matrix.inverse(), [[0.6, -0.7], [-0.2, 0.4]])
+        self.assertIdentityAlmostEqual(matrix @ matrix.inverse(), 2)
+
+    def test_determinant_and_inverse_three_by_three(self):
+        matrix = Matrix([[1, 2, 3], [0, 1, 4], [5, 6, 0]])
+        self.assertAlmostEqual(matrix.determinant(), 1)
+        self.assertMatrixAlmostEqual(matrix.inverse(),
+                                     [[-24, 18, 5], [20, -15, -4], [-5, 4, 1]])
+        self.assertIdentityAlmostEqual(matrix @ matrix.inverse(), 3)
+
+    def test_partial_pivoting_and_sign(self):
+        matrix = Matrix([[0, 2], [3, 4]])
+        self.assertAlmostEqual(matrix.determinant(), -6)
+        self.assertMatrixAlmostEqual(matrix.inverse(), [[-2 / 3, 1 / 3], [0.5, 0]])
+        self.assertIdentityAlmostEqual(matrix @ matrix.inverse(), 2)
+
+    def test_identity_matrices(self):
+        for size in (1, 2, 3, 5):
+            with self.subTest(size=size):
+                matrix = Matrix([[float(i == j) for j in range(size)]
+                                 for i in range(size)])
+                self.assertAlmostEqual(matrix.determinant(), 1)
+                self.assertIdentityAlmostEqual(matrix.inverse(), size)
+
+    def test_four_by_four_and_fractional_entries(self):
+        matrix = Matrix([[1.5, 2, 0, 0], [0, -2, 1, 0],
+                         [0, 0, 0.5, 3], [0, 0, 0, 4]])
+        self.assertAlmostEqual(matrix.determinant(), -6)
+        self.assertIdentityAlmostEqual(matrix @ matrix.inverse(), 4)
+        self.assertIdentityAlmostEqual(matrix.inverse() @ matrix, 4)
+
+    def test_singular_matrices(self):
+        for rows in (
+            [[0]],
+            [[1, 2], [2, 4]],
+            [[1, 2, 3], [2, 4, 6], [1, 0, 1]],
+        ):
+            with self.subTest(rows=rows):
+                matrix = Matrix(rows)
+                self.assertAlmostEqual(matrix.determinant(), 0)
+                with self.assertRaises(ValueError):
+                    matrix.inverse()
+
+    def test_non_square_matrices(self):
+        for rows in ([[1, 2]], [[1], [2]], [[1, 2, 3], [4, 5, 6]]):
+            with self.subTest(rows=rows):
+                matrix = Matrix(rows)
+                with self.assertRaises(ValueError):
+                    matrix.determinant()
+                with self.assertRaises(ValueError):
+                    matrix.inverse()
+
+    def test_original_matrix_is_unchanged(self):
+        matrix = Matrix([[0, 2], [3, 4]])
+        before = matrix.rows
+        matrix.determinant()
+        matrix.inverse()
+        self.assertEqual(matrix.rows, before)
+
+
+
 if __name__ == "__main__":
     unittest.main()

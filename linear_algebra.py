@@ -150,10 +150,75 @@ class Matrix:
                 raise ValueError("left columns must match right rows")
             columns = tuple(zip(*other.rows))
             return Matrix(
-                (sum(a * b for a, b in zip(row, column)) for column in columns)
+                tuple(sum(a * b for a, b in zip(row, column)) for column in columns)
                 for row in self.rows
             )
         raise TypeError("matrix multiplication requires Matrix or Vector")
 
     def transpose(self):
         return Matrix(zip(*self.rows))
+
+    def _square_dimension(self):
+        height, width = self.shape
+        if height != width:
+            raise ValueError("determinant and inverse require a square matrix")
+        return height
+
+    def determinant(self):
+        """Compute the determinant by elimination with partial pivoting.
+
+        A singular square matrix has determinant zero. Non-square matrices
+        raise ValueError.
+        """
+        size = self._square_dimension()
+        work = [list(row) for row in self.rows]
+        sign = 1.0
+        for col in range(size):
+            pivot_row = max(range(col, size), key=lambda row: abs(work[row][col]))
+            if work[pivot_row][col] == 0.0:
+                return 0.0
+            if pivot_row != col:
+                work[col], work[pivot_row] = work[pivot_row], work[col]
+                sign = -sign
+            pivot = work[col][col]
+            for row in range(col + 1, size):
+                factor = work[row][col] / pivot
+                work[row][col] = 0.0
+                for index in range(col + 1, size):
+                    work[row][index] -= factor * work[col][index]
+        result = sign * math.prod(work[index][index] for index in range(size))
+        if not math.isfinite(result):
+            raise ValueError("determinant is outside the finite floating-point range")
+        return result
+
+    def inverse(self):
+        """Return the inverse via Gauss-Jordan elimination with partial pivoting.
+
+        A non-square or singular matrix raises ValueError.
+        """
+        size = self._square_dimension()
+        work = [list(row) for row in self.rows]
+        inverse = [[float(row == col) for col in range(size)] for row in range(size)]
+        for col in range(size):
+            pivot_row = max(range(col, size), key=lambda row: abs(work[row][col]))
+            pivot = work[pivot_row][col]
+            if pivot == 0.0:
+                raise ValueError("singular matrix has no inverse")
+            if pivot_row != col:
+                work[col], work[pivot_row] = work[pivot_row], work[col]
+                inverse[col], inverse[pivot_row] = inverse[pivot_row], inverse[col]
+            pivot = work[col][col]
+            for index in range(size):
+                work[col][index] /= pivot
+                inverse[col][index] /= pivot
+            for row in range(size):
+                if row == col:
+                    continue
+                factor = work[row][col]
+                if factor == 0.0:
+                    continue
+                for index in range(size):
+                    work[row][index] -= factor * work[col][index]
+                    inverse[row][index] -= factor * inverse[col][index]
+                work[row][col] = 0.0
+        return Matrix(inverse)

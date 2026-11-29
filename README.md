@@ -33,7 +33,23 @@ print((m @ v).values)           # (11.0, 25.0)
 print(m.transpose().rows)      # ((1.0, 3.0), (2.0, 4.0))
 ```
 
-All arithmetic returns new objects; original inputs are not modified. Determinants and matrix inversion are **not implemented** in this initial stage.
+All arithmetic returns new objects; original inputs are not modified.
+
+### Determinant and inverse
+
+Square matrices of any positive dimension additionally support:
+
+- `m.determinant()`: determinant using Gaussian elimination with partial pivoting. A singular square matrix has determinant `0.0`.
+- `m.inverse()`: inverse using Gauss–Jordan elimination with partial pivoting. A singular matrix raises `ValueError`.
+
+Both methods reject non-square matrices with `ValueError` and leave the original matrix unchanged. As with ordinary floating-point linear algebra, very ill-conditioned matrices can suffer numerical loss of precision.
+
+```python
+m = Matrix([[4, 7], [2, 6]])
+print(m.determinant())          # 10.0
+print(m.inverse().rows)         # approximately ((0.6, -0.7), (-0.2, 0.4))
+print((m @ m.inverse()).rows)   # approximately the 2x2 identity
+```
 
 ### Tests
 
@@ -43,4 +59,4 @@ From the repository root, run:
 python -m unittest discover -v
 ```
 
-The test suite in `test_linear_algebra.py` covers vector and matrix operations, rectangular dimensions, fractional and negative elements, immutability and validation errors.
+The test suite in `test_linear_algebra.py` covers vector and matrix operations, rectangular dimensions, fractional and negative elements, immutability, determinant and inverse operations, and validation errors.
