@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import tempfile
 
 
 _FORMAT_VERSION = 1
@@ -95,9 +96,10 @@ def _index_key(value):
 class MiniDocDB:
     """Store JSON-compatible dictionaries under persistent positive integer IDs.
 
-    Every successful mutation writes the entire database to *path*. Queries
-    return detached copies. Transactions, atomic file replacement, concurrent
-    writers are not yet supported. Equality indexes are maintained in memory.
+    Outside a transaction, every mutation atomically persists the database.
+    Transactions stage changes in memory until commit(); rollback() restores
+    the pre-transaction state. Queries return detached copies. Concurrent
+    writers and cross-process transaction isolation are not supported.
     """
 
     def __init__(self, path):
@@ -116,6 +118,7 @@ class MiniDocDB:
         self._indexes = {}
         self._document_order = {}
         self._next_order = 0
+        self._transaction_snapshot = None
         try:
             with open(path, "r", encoding="utf-8") as file:
                 state = json.load(file, object_pairs_hook=_unique_keys,
@@ -167,7 +170,54 @@ class MiniDocDB:
         if doc_id < 1:
             raise ValueError("document ID must be positive")
 
+    def begin(self):
+        """Begin a transaction; nested transactions are not supported."""
+        if self._transaction_snapshot is not None:
+            raise RuntimeError("a transaction is already active")
+        # Document values are already detached from callers and never mutated
+        # in place by the public API. Snapshot the mapping and rebuild index
+        # buckets on rollback, rather than aliasing mutable bucket sets.
+        self._transaction_snapshot = (
+            dict(self._documents), self._next_id, list(self._index_fields),
+            dict(self._document_order), self._next_order,
+        )
+
+    def commit(self):
+        """Atomically persist staged changes; retain transaction on failure."""
+        if self._transaction_snapshot is None:
+            raise RuntimeError("no active transaction")
+        # A failed write before os.replace leaves the original file intact.
+        # Keep both staged data and the snapshot so rollback or retry works.
+        self._persist(self._documents, self._next_id, self._index_fields)
+        self._transaction_snapshot = None
+
+    def rollback(self):
+        """Discard all staged document, ID, order and index changes."""
+        if self._transaction_snapshot is None:
+            raise RuntimeError("no active transaction")
+        records, next_id, fields, order, next_order = self._transaction_snapshot
+        self._documents = records
+        self._next_id = next_id
+        self._index_fields = fields
+        self._indexes = {field: self._build_index(field, records) for field in fields}
+        self._document_order = order
+        self._next_order = next_order
+        self._transaction_snapshot = None
+
     def _save(self, records, next_id, index_fields=None):
+        """Autocommit outside a transaction; defer persistence inside one."""
+        if self._transaction_snapshot is not None:
+            return
+        self._persist(records, next_id, index_fields)
+
+    def _persist(self, records, next_id, index_fields=None):
+        """Write and fsync a sibling temporary file, then atomically replace.
+
+        All failures before replacement leave the old database untouched.
+        The temporary file is removed on ordinary errors. An unexpected
+        process termination may leave an ignored temporary file alongside
+        the last committed database.
+        """
         if index_fields is None:
             index_fields = self._index_fields
         state = {
@@ -176,9 +226,45 @@ class MiniDocDB:
             "documents": {str(doc_id): document for doc_id, document in records.items()},
             "indexes": list(index_fields),
         }
-        with open(self.path, "w", encoding="utf-8") as file:
-            json.dump(state, file, ensure_ascii=False, allow_nan=False, indent=2)
-            file.write("\n")
+        directory = os.path.dirname(os.path.abspath(self.path))
+        fd, temp_path = tempfile.mkstemp(
+            prefix="." + os.path.basename(self.path) + ".",
+            suffix=".tmp", dir=directory,
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                fd = -1  # fdopen now owns the descriptor
+                json.dump(state, file, ensure_ascii=False, allow_nan=False, indent=2)
+                file.write("\n")
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temp_path, self.path)
+        finally:
+            if fd != -1:
+                os.close(fd)
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+
+        # On POSIX, syncing the directory helps make the new name durable.
+        # Replacement has already succeeded, so do not report a failed
+        # transaction after this point: a rollback cannot undo that replace.
+        if os.name == "posix":
+            try:
+                dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            except OSError:
+                pass
+            else:
+                try:
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass  # best effort; not a post-replace commit failure
+                finally:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass  # replacement already committed
 
     @staticmethod
     def _build_index(field, records):
