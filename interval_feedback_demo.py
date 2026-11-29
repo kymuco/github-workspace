@@ -10,4 +10,4 @@ def validate_interval(start, end):
 
 def overlaps(a, b):
     """Check whether two half-open intervals overlap."""
-    return a[0] <= b[1] and b[0] <= a[1]
+    return a[0] < b[1] and b[0] < a[1]
