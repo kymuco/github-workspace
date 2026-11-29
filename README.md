@@ -39,6 +39,37 @@ Run from the repository root:
 python -m unittest discover -v
 ```
 
-`test_weighted_graph.py` covers both graph types, traversal order, cycles, isolated and disconnected vertices, negative weights, and invalid inputs.
+`test_weighted_graph.py` covers both graph types, traversal order, cycles, isolated and disconnected vertices, negative weights, invalid inputs, shortest paths, and reachable or unreachable negative cycles.
 
-**Scope:** This initial stage does not implement Dijkstra, Bellman–Ford, or negative-cycle detection. Those algorithms are reserved for the next task.
+### Shortest paths
+
+- `dijkstra(start)` returns a dictionary mapping **every vertex** to its shortest distance from `start`, using a `heapq` priority queue. **Any negative edge anywhere in the graph**, including an unreachable component, causes `ValueError`.
+- `bellman_ford(start)` returns the same mapping and supports negative edge weights. It raises `ValueError` for a **negative-weight cycle reachable from `start`**. Negative cycles in unreachable components are ignored.
+- Both return `math.inf` for unreachable vertices and `0.0` for the start (unless a reachable negative cycle makes distances undefined). An unknown start raises `ValueError`. Neither algorithm changes graph edges or BFS/DFS order.
+- In undirected graphs, each edge is traversable in **both directions**. A reachable negative undirected edge therefore creates a negative cycle, which Bellman–Ford rejects.
+
+Directed example with a negative edge but no negative cycle:
+
+```python
+import math
+from weighted_graph import WeightedGraph
+
+g = WeightedGraph(directed=True)
+g.add_edge("A", "B", 4)
+g.add_edge("A", "C", 5)
+g.add_edge("B", "C", -2)
+g.add_vertex("isolated")
+
+print(g.bellman_ford("A"))  # {'A': 0.0, 'B': 4.0, 'C': 2.0, 'isolated': inf}
+# g.dijkstra("A") would raise ValueError because of the negative edge.
+```
+
+Nonnegative example:
+
+```python
+g = WeightedGraph()
+g.add_edge("A", "B", 1.5)
+g.add_edge("B", "C", 2)
+assert math.isclose(g.dijkstra("A")["C"], 3.5)
+assert math.isclose(g.bellman_ford("A")["C"], 3.5)
+```

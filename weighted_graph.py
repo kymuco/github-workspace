@@ -1,6 +1,8 @@
 """Deterministic weighted graphs using only the Python standard library."""
 
 from collections import deque
+from heapq import heappop, heappush
+from itertools import count
 import math
 from numbers import Real
 
@@ -94,3 +96,49 @@ class WeightedGraph:
             order.append(current)
             stack.extend(reversed(self._adjacency[current]))
         return order
+
+    def dijkstra(self, start):
+        """Shortest distances via heapq; reject negative edges anywhere."""
+        self._require_known(start)
+        if any(weight < 0 for neighbors in self._adjacency.values()
+               for weight in neighbors.values()):
+            raise ValueError("Dijkstra requires nonnegative edge weights")
+        distances = {vertex: math.inf for vertex in self._adjacency}
+        distances[start] = 0.0
+        sequence = count()
+        heap = [(0.0, next(sequence), start)]
+        while heap:
+            distance, _, vertex = heappop(heap)
+            if distance > distances[vertex]:
+                continue
+            for neighbor, weight in self._adjacency[vertex].items():
+                candidate = distance + weight
+                if candidate < distances[neighbor]:
+                    distances[neighbor] = candidate
+                    heappush(heap, (candidate, next(sequence), neighbor))
+        return distances
+
+    def bellman_ford(self, start):
+        """Shortest distances; reject negative cycles reachable from start."""
+        self._require_known(start)
+        distances = {vertex: math.inf for vertex in self._adjacency}
+        distances[start] = 0.0
+        edges = [(source, target, weight)
+                 for source, neighbors in self._adjacency.items()
+                 for target, weight in neighbors.items()]
+        for _ in range(len(distances) - 1):
+            updated = False
+            for source, target, weight in edges:
+                if distances[source] == math.inf:
+                    continue
+                candidate = distances[source] + weight
+                if candidate < distances[target]:
+                    distances[target] = candidate
+                    updated = True
+            if not updated:
+                break
+        for source, target, weight in edges:
+            if (distances[source] != math.inf
+                    and distances[source] + weight < distances[target]):
+                raise ValueError("negative-weight cycle reachable from start")
+        return distances
