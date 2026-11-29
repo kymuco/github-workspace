@@ -75,12 +75,29 @@ def _json_values_equal(left, right):
     return left == right
 
 
+def _index_key(value):
+    """Hashable scalar equality key; complex JSON values use scan fallback.
+
+    The numeric tag deliberately makes 1 and 1.0 equivalent, but keeps
+    booleans distinct from numbers, matching _json_values_equal.
+    """
+    if value is None:
+        return ("null",)
+    if type(value) is bool:
+        return ("boolean", value)
+    if type(value) in (int, float):
+        return ("number", value)
+    if type(value) is str:
+        return ("string", value)
+    return None
+
+
 class MiniDocDB:
     """Store JSON-compatible dictionaries under persistent positive integer IDs.
 
     Every successful mutation writes the entire database to *path*. Queries
     return detached copies. Transactions, atomic file replacement, concurrent
-    writers and indexes are not yet supported.
+    writers are not yet supported. Equality indexes are maintained in memory.
     """
 
     def __init__(self, path):
@@ -95,6 +112,10 @@ class MiniDocDB:
         self.path = path
         self._documents = {}
         self._next_id = 1
+        self._index_fields = []
+        self._indexes = {}
+        self._document_order = {}
+        self._next_order = 0
         try:
             with open(path, "r", encoding="utf-8") as file:
                 state = json.load(file, object_pairs_hook=_unique_keys,
@@ -105,8 +126,15 @@ class MiniDocDB:
             raise ValueError("invalid MiniDocDB storage file") from exc
 
         try:
-            if type(state) is not dict or set(state) != {"version", "next_id", "documents"}:
+            if (type(state) is not dict or
+                    set(state) not in ({"version", "next_id", "documents"},
+                                       {"version", "next_id", "documents", "indexes"})):
                 raise ValueError("unexpected storage structure")
+            fields = state.get("indexes", [])
+            if (type(fields) is not list or
+                    any(type(field) is not str or not field for field in fields) or
+                    len(set(fields)) != len(fields)):
+                raise ValueError("invalid index definitions")
             if type(state["version"]) is not int or state["version"] != _FORMAT_VERSION:
                 raise ValueError("unsupported storage version")
             next_id = state["next_id"]
@@ -127,6 +155,10 @@ class MiniDocDB:
             raise ValueError("invalid MiniDocDB storage file") from exc
         self._documents = loaded
         self._next_id = next_id
+        self._index_fields = fields
+        self._indexes = {field: self._build_index(field, loaded) for field in fields}
+        self._document_order = {doc_id: position for position, doc_id in enumerate(loaded)}
+        self._next_order = len(loaded)
 
     @staticmethod
     def _validate_id(doc_id):
@@ -135,15 +167,79 @@ class MiniDocDB:
         if doc_id < 1:
             raise ValueError("document ID must be positive")
 
-    def _save(self, records, next_id):
+    def _save(self, records, next_id, index_fields=None):
+        if index_fields is None:
+            index_fields = self._index_fields
         state = {
             "version": _FORMAT_VERSION,
             "next_id": next_id,
             "documents": {str(doc_id): document for doc_id, document in records.items()},
+            "indexes": list(index_fields),
         }
         with open(self.path, "w", encoding="utf-8") as file:
             json.dump(state, file, ensure_ascii=False, allow_nan=False, indent=2)
             file.write("\n")
+
+    @staticmethod
+    def _build_index(field, records):
+        buckets = {}
+        for doc_id, document in records.items():
+            if field in document:
+                key = _index_key(document[field])
+                if key is not None:
+                    buckets.setdefault(key, set()).add(doc_id)
+        return buckets
+
+    def _index_add(self, doc_id, document):
+        for field, buckets in self._indexes.items():
+            if field in document:
+                key = _index_key(document[field])
+                if key is not None:
+                    buckets.setdefault(key, set()).add(doc_id)
+
+    def _index_remove(self, doc_id, document):
+        for field, buckets in self._indexes.items():
+            if field in document:
+                key = _index_key(document[field])
+                if key is not None:
+                    bucket = buckets[key]
+                    bucket.remove(doc_id)
+                    if not bucket:
+                        del buckets[key]
+
+    @staticmethod
+    def _validate_index_field(field):
+        if type(field) is not str:
+            raise TypeError("index field must be a string")
+        if not field:
+            raise ValueError("index field must not be empty")
+
+    def create_index(self, field):
+        """Persist an equality index definition; return False if it exists."""
+        self._validate_index_field(field)
+        if field in self._indexes:
+            return False
+        buckets = self._build_index(field, self._documents)
+        fields = [*self._index_fields, field]
+        self._save(self._documents, self._next_id, fields)
+        self._index_fields = fields
+        self._indexes[field] = buckets
+        return True
+
+    def drop_index(self, field):
+        """Remove an equality index definition; return False if absent."""
+        self._validate_index_field(field)
+        if field not in self._indexes:
+            return False
+        fields = [name for name in self._index_fields if name != field]
+        self._save(self._documents, self._next_id, fields)
+        self._index_fields = fields
+        del self._indexes[field]
+        return True
+
+    def list_indexes(self):
+        """Return a detached list of indexed top-level field names."""
+        return list(self._index_fields)
 
     def insert(self, document):
         """Insert a document, persist it and return a never-reused integer ID."""
@@ -154,6 +250,9 @@ class MiniDocDB:
         self._save(records, doc_id + 1)
         self._documents = records
         self._next_id = doc_id + 1
+        self._document_order[doc_id] = self._next_order
+        self._next_order += 1
+        self._index_add(doc_id, copy)
         return doc_id
 
     def get(self, doc_id):
@@ -171,6 +270,8 @@ class MiniDocDB:
         records = dict(self._documents)
         records[doc_id] = copy
         self._save(records, self._next_id)
+        self._index_remove(doc_id, self._documents[doc_id])
+        self._index_add(doc_id, copy)
         self._documents = records
         return True
 
@@ -182,6 +283,8 @@ class MiniDocDB:
         records = dict(self._documents)
         del records[doc_id]
         self._save(records, self._next_id)
+        self._index_remove(doc_id, self._documents[doc_id])
+        del self._document_order[doc_id]
         self._documents = records
         return True
 
@@ -215,7 +318,30 @@ class MiniDocDB:
             if limit < 0:
                 raise ValueError("limit must be nonnegative")
 
-        documents = [document for document in self._documents.values()
+        # Intersect applicable scalar equality indexes. Unsupported JSON
+        # values (lists and objects) fall back to a scan; all candidates are
+        # still checked with the original equality semantics below.
+        candidate_ids = None
+        if filters:
+            for field, value in filters.items():
+                if field in self._indexes:
+                    key = _index_key(value)
+                    if key is not None:
+                        bucket = self._indexes[field].get(key, set())
+                        if candidate_ids is None:
+                            candidate_ids = set(bucket)
+                        else:
+                            candidate_ids.intersection_update(bucket)
+                        if not candidate_ids:
+                            break
+        if candidate_ids is None:
+            candidates = self._documents.values()
+        else:
+            # Only visit matching candidates; preserve the exact original
+            # insertion order, even for externally reordered storage files.
+            candidates = (self._documents[doc_id] for doc_id in
+                          sorted(candidate_ids, key=self._document_order.__getitem__))
+        documents = [document for document in candidates
                      if filters is None or all(
                          field in document and _json_values_equal(document[field], value)
                          for field, value in filters.items())]

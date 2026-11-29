@@ -2,7 +2,7 @@
 
 ## MiniDocDB — Storage Engine (stage 1 of 4)
 
-`minidocdb` is a standard-library-only Python package providing a small, persistent JSON document store. Stage 1 implements CRUD and file-backed storage. Stage 2 adds a Query Engine; indexes, transactions, concurrency control and crash-safe atomic replacement remain future work.
+`minidocdb` is a standard-library-only Python package providing a small, persistent JSON document store. Stage 1 implements CRUD and file-backed storage. Stage 2 adds a Query Engine and stage 3 adds persistent equality-index definitions. Transactions, concurrency control and crash-safe atomic replacement remain future work.
 
 ### API
 
@@ -37,7 +37,7 @@ From the repository root:
 python -m unittest discover -v
 ```
 
-`test_minidocdb.py` covers CRUD, full replacement, persistence, stable IDs, detached copies, invalid inputs and preservation of malformed storage files. `test_minidocdb_query.py` covers filtering, sorting, pagination, searching, validation and query/CRUD compatibility.
+`test_minidocdb.py` covers CRUD, full replacement, persistence, stable IDs, detached copies, invalid inputs and preservation of malformed storage files. `test_minidocdb_query.py` covers filtering, sorting, pagination, searching, validation and query/CRUD compatibility. `test_minidocdb_index.py` covers index lifecycle, persistence, CRUD consistency, scalar/complex values, result equivalence and performance of indexed filtering.
 
 
 ## MiniDocDB — Query Engine (stage 2 of 4)
@@ -75,4 +75,38 @@ print(db.find({"team": "math"}, sort_by="score", descending=True,
 print(db.search("ADA", fields=["name"]))  # [{'name': 'Ada', 'team': 'math', 'score': 10}]
 ```
 
-**Limitations:** Queries currently scan records in memory (no indexes). Stage 3 adds indexing; stage 4 adds transactions and recovery. Concurrent writers and crash-safe atomic replacement are not supported in stage 2.
+**Limitations:** Queries without a suitable equality index scan records in memory. Stage 3 adds equality indexes for selected top-level fields; stage 4 adds transactions and recovery. Concurrent writers and crash-safe atomic replacement are not supported yet.
+
+
+## MiniDocDB — Index Engine (stage 3 of 4)
+
+Indexes are **optional equality accelerators** for `find(filters=...)`. They do not alter the existing Storage or Query API, document content, matching semantics, insertion order, stable sorting or pagination. `search()` remains a substring scan and is not accelerated by equality indexes.
+
+### Index API
+
+```python
+from minidocdb import MiniDocDB
+
+db = MiniDocDB("records.json")
+db.insert({"team": "math", "score": 10})
+db.insert({"team": "code", "score": 20})
+db.insert({"team": "math", "score": 15})
+
+print(db.create_index("team"))  # True; False if already indexed
+print(db.create_index("score"))  # True
+print(db.list_indexes())         # ['team', 'score']
+print(db.find({"team": "math"}, sort_by="score", descending=True, limit=1))
+# [{'team': 'math', 'score': 15}]
+print(db.drop_index("score"))    # True; False if not indexed
+```
+
+- `create_index(field) -> bool` builds and persists an index on a **nonempty top-level field name**. Repeating an existing definition returns `False` without rewriting the file.
+- `drop_index(field) -> bool` removes a definition and persists the change; absent indexes return `False` without writing.
+- `list_indexes() -> list[str]` returns a detached list of indexed fields in creation order.
+- `field` must be a nonempty string (`TypeError` for other types; `ValueError` for empty strings).
+
+Index definitions are saved in the same JSON storage file as the documents, under `indexes`. The original version-1 files without that field remain readable. The internal lookup tables are **rebuilt when opening** the database; they are kept consistent after successful `insert()`, full-replacement `update()` and `delete()` operations. Missing fields are never treated as `null`.
+
+Indexes hash **scalar JSON values**: strings, booleans, numbers and `null`/`None`. Numeric `1` and `1.0` compare equal; booleans remain distinct from numbers. Multiple indexed filters are intersected, then every candidate is checked with the original Query Engine equality rules. Filters on lists or objects use the normal scan fallback, even when their field has an index; this avoids incorrect matches for unhashable or nested values. Other indexed scalar conditions may still narrow those scans. Duplicate values are supported.
+
+Candidate results are restored to original insertion order **before** the existing stable sort and pagination steps. An index can reduce equality checks for selective scalar filters, but is not a full-text, range, or sorting index. The index structures live in process memory, and maintaining them adds memory and write overhead. This stage still rewrites the storage file on successful mutations and does **not** provide transactions, concurrent-writer safety, atomic replacement or crash recovery; those are planned for stage 4.
