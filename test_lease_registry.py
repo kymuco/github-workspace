@@ -292,6 +292,289 @@ class LeaseRegistryTests(unittest.TestCase):
         self.assertEqual(lease.token, 1)
         self.assertEqual(registry.get_lease("gpu"), lease)
 
+class LeaseLifecycleTests(unittest.TestCase):
+    """Renewal/release tests supplement the original 33 regression cases."""
+
+    def setUp(self):
+        self.clock = FakeClock()
+        self.registry = LeaseRegistry(self.clock)
+        self.registry.register_resource("gpu")
+
+    def acquire(self, agent="ragna", ttl=10):
+        return self.registry.acquire("gpu", agent, ttl)
+
+    def test_renew_extends_from_previous_deadline(self):
+        old = self.acquire()
+        self.clock.now = 101
+        renewed = self.registry.renew("gpu", "ragna", old.token, 5)
+        self.assertEqual(renewed.expires_at, 115)
+        self.assertEqual(renewed.token, 1)
+        self.assertEqual(renewed.agent_id, "ragna")
+        self.assertEqual(old.expires_at, 110)
+        self.assertIs(self.registry.get_lease("gpu"), renewed)
+        self.assertEqual(self.registry.last_token("gpu"), 1)
+
+    def test_renew_just_before_expiry(self):
+        old = self.acquire()
+        self.clock.now = 109.999
+        renewed = self.registry.renew("gpu", "ragna", old.token, 2)
+        self.assertEqual(renewed.expires_at, 112)
+        self.clock.now = 110
+        self.assertIs(self.registry.get_lease("gpu"), renewed)
+
+    def test_renew_at_exact_expiry_rejected_atomically(self):
+        old = self.acquire()
+        self.clock.now = 110
+        with self.assertRaises(ValueError):
+            self.registry.renew("gpu", "ragna", old.token, 2)
+        self.assertIs(self.registry._resources["gpu"]["lease"], old)
+        self.assertEqual(self.registry.last_token("gpu"), 1)
+
+    def test_renew_after_expiry_rejected(self):
+        old = self.acquire()
+        self.clock.now = 111
+        with self.assertRaises(ValueError):
+            self.registry.renew("gpu", "ragna", old.token, 2)
+        self.assertEqual(self.registry.acquire("gpu", "yuki", 5).token, 2)
+
+    def test_renew_by_other_agent_rejected(self):
+        old = self.acquire()
+        with self.assertRaises(ValueError):
+            self.registry.renew("gpu", "yuki", old.token, 2)
+        self.assertIs(self.registry.get_lease("gpu"), old)
+
+    def test_renew_with_wrong_token_rejected(self):
+        old = self.acquire()
+        for token in (2, 1000):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                self.registry.renew("gpu", "ragna", token, 2)
+        self.assertIs(self.registry.get_lease("gpu"), old)
+
+    def test_renew_same_token_multiple_times(self):
+        old = self.acquire()
+        one = self.registry.renew("gpu", "ragna", old.token, 2)
+        two = self.registry.renew("gpu", "ragna", old.token, 3)
+        self.assertEqual((one.expires_at, two.expires_at), (112, 115))
+        self.assertEqual(self.registry.last_token("gpu"), 1)
+
+    def test_renew_invalid_ttl_rejected_without_clock_read(self):
+        old = self.acquire()
+        previous_calls = self.clock.calls
+        for ttl in (None, True, "2", [], 1 + 2j):
+            with self.subTest(ttl=ttl), self.assertRaises(TypeError):
+                self.registry.renew("gpu", "ragna", old.token, ttl)
+        for ttl in (0, -1, float("nan"), float("inf"), 10 ** 500):
+            with self.subTest(ttl=str(ttl)[:40]), self.assertRaises(ValueError):
+                self.registry.renew("gpu", "ragna", old.token, ttl)
+        self.assertEqual(self.clock.calls, previous_calls)
+        self.assertIs(self.registry._resources["gpu"]["lease"], old)
+        self.assertEqual(self.registry.last_token("gpu"), 1)
+
+    def test_renew_ttl_too_small_to_extend(self):
+        old = self.acquire()
+        with self.assertRaises(ValueError):
+            self.registry.renew("gpu", "ragna", old.token, 1e-300)
+        self.assertIs(self.registry.get_lease("gpu"), old)
+
+    def test_renew_overflow_deadline_atomic(self):
+        self.clock.now = 1e308
+        old = self.acquire(ttl=1e292)
+        with self.assertRaises(ValueError):
+            self.registry.renew("gpu", "ragna", old.token, 1e308)
+        self.assertIs(self.registry.get_lease("gpu"), old)
+        self.assertEqual(self.registry.last_token("gpu"), 1)
+
+    def test_renew_fractional_ttl(self):
+        old = self.acquire(ttl=1)
+        renewed = self.registry.renew("gpu", "ragna", old.token, .25)
+        self.assertEqual(renewed.expires_at, 101.25)
+
+    def test_release_success_and_immediate_reacquire(self):
+        old = self.acquire()
+        self.assertIsNone(self.registry.release("gpu", "ragna", old.token))
+        self.assertIsNone(self.registry.get_lease("gpu"))
+        self.assertFalse(self.registry.is_expired("gpu"))
+        self.assertEqual(self.registry.last_token("gpu"), 1)
+        new = self.acquire("yuki")
+        self.assertEqual((new.agent_id, new.token), ("yuki", 2))
+
+    def test_release_same_agent_reacquire_increases_token(self):
+        old = self.acquire()
+        self.registry.release("gpu", "ragna", old.token)
+        self.assertEqual(self.acquire().token, 2)
+
+    def test_release_repeated_rejected(self):
+        old = self.acquire()
+        self.registry.release("gpu", "ragna", old.token)
+        with self.assertRaises(ValueError):
+            self.registry.release("gpu", "ragna", old.token)
+        self.assertIsNone(self.registry.get_lease("gpu"))
+        self.assertEqual(self.registry.last_token("gpu"), 1)
+
+    def test_release_other_agent_rejected(self):
+        old = self.acquire()
+        with self.assertRaises(ValueError):
+            self.registry.release("gpu", "yuki", old.token)
+        self.assertIs(self.registry.get_lease("gpu"), old)
+
+    def test_release_wrong_token_rejected(self):
+        old = self.acquire()
+        with self.assertRaises(ValueError):
+            self.registry.release("gpu", "ragna", 2)
+        self.assertIs(self.registry.get_lease("gpu"), old)
+
+    def test_release_at_exact_expiration_rejected(self):
+        old = self.acquire()
+        self.clock.now = 110
+        with self.assertRaises(ValueError):
+            self.registry.release("gpu", "ragna", old.token)
+        self.assertTrue(self.registry.is_expired("gpu"))
+        self.assertIs(self.registry._resources["gpu"]["lease"], old)
+        self.assertEqual(self.acquire("yuki").token, 2)
+
+    def test_release_after_expiration_rejected(self):
+        old = self.acquire()
+        self.clock.now = 111
+        with self.assertRaises(ValueError):
+            self.registry.release("gpu", "ragna", old.token)
+        self.assertIs(self.registry._resources["gpu"]["lease"], old)
+
+    def test_stale_token_after_expiration_and_reacquisition(self):
+        old = self.acquire()
+        self.clock.now = 110
+        new = self.acquire("yuki")
+        with self.assertRaises(ValueError):
+            self.registry.renew("gpu", "ragna", old.token, 2)
+        with self.assertRaises(ValueError):
+            self.registry.release("gpu", "ragna", old.token)
+        self.assertIs(self.registry.get_lease("gpu"), new)
+        self.assertEqual(self.registry.last_token("gpu"), 2)
+
+    def test_stale_token_after_release_and_reacquisition(self):
+        old = self.acquire()
+        self.registry.release("gpu", "ragna", old.token)
+        new = self.acquire("ragna")
+        with self.assertRaises(ValueError):
+            self.registry.release("gpu", "ragna", old.token)
+        with self.assertRaises(ValueError):
+            self.registry.renew("gpu", "ragna", old.token, 2)
+        self.assertIs(self.registry.get_lease("gpu"), new)
+        self.assertEqual(new.token, 2)
+
+    def test_invalid_tokens_rejected_without_clock_read(self):
+        old = self.acquire()
+        before = self.clock.calls
+        for token in (None, True, False, 1.0, "1", [], {}):
+            with self.subTest(token=token), self.assertRaises(TypeError):
+                self.registry.renew("gpu", "ragna", token, 2)
+            with self.subTest(token=token), self.assertRaises(TypeError):
+                self.registry.release("gpu", "ragna", token)
+        for token in (0, -1):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                self.registry.renew("gpu", "ragna", token, 2)
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                self.registry.release("gpu", "ragna", token)
+        self.assertEqual(self.clock.calls, before)
+        self.assertIs(self.registry._resources["gpu"]["lease"], old)
+
+    def test_invalid_agents_rejected_without_clock_read(self):
+        old = self.acquire()
+        before = self.clock.calls
+        for agent in (None, True, 42, [], {}):
+            with self.subTest(agent=agent), self.assertRaises(TypeError):
+                self.registry.renew("gpu", agent, old.token, 2)
+            with self.subTest(agent=agent), self.assertRaises(TypeError):
+                self.registry.release("gpu", agent, old.token)
+        for agent in ("", " \t"):
+            with self.subTest(agent=agent), self.assertRaises(ValueError):
+                self.registry.renew("gpu", agent, old.token, 2)
+            with self.subTest(agent=agent), self.assertRaises(ValueError):
+                self.registry.release("gpu", agent, old.token)
+        self.assertEqual(self.clock.calls, before)
+        self.assertIs(self.registry._resources["gpu"]["lease"], old)
+
+    def test_unknown_resource_for_renew_and_release(self):
+        old = self.acquire()
+        for operation in (lambda: self.registry.renew("unknown", "ragna", old.token, 2),
+                          lambda: self.registry.release("unknown", "ragna", old.token)):
+            with self.assertRaises(KeyError):
+                operation()
+        self.assertIs(self.registry.get_lease("gpu"), old)
+
+    def test_invalid_resource_ids_for_renew_and_release(self):
+        old = self.acquire()
+        for resource in (None, 2, True):
+            with self.subTest(resource=resource), self.assertRaises(TypeError):
+                self.registry.renew(resource, "ragna", old.token, 2)
+            with self.subTest(resource=resource), self.assertRaises(TypeError):
+                self.registry.release(resource, "ragna", old.token)
+        for resource in ("", " \t"):
+            with self.subTest(resource=resource), self.assertRaises(ValueError):
+                self.registry.renew(resource, "ragna", old.token, 2)
+            with self.subTest(resource=resource), self.assertRaises(ValueError):
+                self.registry.release(resource, "ragna", old.token)
+        self.assertIs(self.registry.get_lease("gpu"), old)
+
+    def test_no_lease_cannot_renew_or_release(self):
+        for operation in (lambda: self.registry.renew("gpu", "ragna", 1, 2),
+                          lambda: self.registry.release("gpu", "ragna", 1)):
+            with self.assertRaises(ValueError):
+                operation()
+        self.assertEqual(self.registry.last_token("gpu"), 0)
+        self.assertIsNone(self.registry.get_lease("gpu"))
+
+    def test_clock_failure_during_renew_and_release_atomic(self):
+        old = self.acquire()
+        self.clock.now = float("nan")
+        for operation in (lambda: self.registry.renew("gpu", "ragna", old.token, 2),
+                          lambda: self.registry.release("gpu", "ragna", old.token)):
+            with self.assertRaises(ValueError):
+                operation()
+        self.assertIs(self.registry._resources["gpu"]["lease"], old)
+        self.assertEqual(self.registry.last_token("gpu"), 1)
+
+    def test_clock_read_once_per_successful_renew_and_release(self):
+        old = self.acquire()
+        before = self.clock.calls
+        self.registry.renew("gpu", "ragna", old.token, 2)
+        self.assertEqual(self.clock.calls, before + 1)
+        self.registry.release("gpu", "ragna", old.token)
+        self.assertEqual(self.clock.calls, before + 2)
+
+    def test_renew_does_not_affect_other_resource(self):
+        self.registry.register_resource("cpu")
+        old = self.acquire()
+        other = self.registry.acquire("cpu", "yuki", 10)
+        self.registry.renew("gpu", "ragna", old.token, 3)
+        self.assertIs(self.registry.get_lease("cpu"), other)
+        self.assertEqual(self.registry.last_token("cpu"), 1)
+
+    def test_release_does_not_affect_other_resource(self):
+        self.registry.register_resource("cpu")
+        old = self.acquire()
+        other = self.registry.acquire("cpu", "yuki", 10)
+        self.registry.release("gpu", "ragna", old.token)
+        self.assertIs(self.registry.get_lease("cpu"), other)
+        self.assertEqual(self.registry.last_token("cpu"), 1)
+
+    def test_fencing_across_many_release_cycles(self):
+        for expected in range(1, 41):
+            lease = self.acquire(agent=f"agent-{expected % 2}")
+            self.assertEqual(lease.token, expected)
+            self.registry.renew("gpu", lease.agent_id, lease.token, 1)
+            self.registry.release("gpu", lease.agent_id, lease.token)
+        self.assertEqual(self.registry.last_token("gpu"), 40)
+        self.assertEqual(self.acquire("yuki").token, 41)
+
+    def test_renewed_lease_blocks_competitors(self):
+        old = self.acquire()
+        self.registry.renew("gpu", "ragna", old.token, 10)
+        self.clock.now = 110
+        with self.assertRaises(ValueError):
+            self.acquire("yuki")
+        self.clock.now = 120
+        self.assertEqual(self.acquire("yuki").token, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
