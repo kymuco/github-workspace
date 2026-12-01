@@ -1,8 +1,8 @@
 """Exclusive, time-bounded resource leases with per-resource fencing tokens.
 
-This stage provides registration, acquisition, expiration, and read-only
-inspection. Renewal, release, JSON persistence, and distributed coordination
-are intentionally reserved for later stages.
+This stage provides registration, acquisition, renewal, release, expiration,
+and read-only inspection. JSON persistence and distributed coordination are
+intentionally reserved for later stages.
 
 Clock values and expiration timestamps use seconds on the same clock scale.
 The default clock is time.time (Unix seconds); tests can inject a callable.
@@ -15,7 +15,7 @@ import time
 
 @dataclass(frozen=True)
 class Lease:
-    """Immutable snapshot of an acquired resource lease.
+    """Immutable snapshot of an acquired or renewed resource lease.
 
     ``token`` is a positive, monotonically increasing fencing token scoped to
     ``resource_id``. ``expires_at`` is exclusive: the lease is expired when
@@ -34,7 +34,8 @@ class LeaseRegistry:
     Resource and agent IDs are nonblank, case-sensitive strings. A resource
     can have at most one unexpired lease. Expired leases may be replaced by
     any agent, including their former owner. Each successful acquisition
-    increases that resource's fencing token; failures never advance it.
+    increases that resource's fencing token; renewal keeps the same token,
+    and release never resets the counter. Failures never advance the counter.
 
     The registry is not thread-safe or a distributed lock service.
     """
@@ -66,6 +67,13 @@ class LeaseRegistry:
         if not math.isfinite(value) or value <= 0:
             raise ValueError("ttl must be positive and finite")
         return value
+
+    @staticmethod
+    def _validate_token(token):
+        if isinstance(token, bool) or not isinstance(token, int):
+            raise TypeError("fencing token must be a positive integer")
+        if token <= 0:
+            raise ValueError("fencing token must be a positive integer")
 
     def _now(self):
         value = self._clock()
@@ -123,6 +131,52 @@ class LeaseRegistry:
         record["lease"] = lease
         return lease
 
+    def _authorized_lease(self, resource_id, agent_id, token):
+        """Validate credentials and expiry without modifying registry state."""
+        record = self._resource(resource_id)
+        self._validate_id(agent_id, "agent ID")
+        self._validate_token(token)
+        lease = record["lease"]
+        # Invalid credentials must not become valid even if the clock moves.
+        if lease is None or lease.agent_id != agent_id or lease.token != token:
+            raise ValueError("no lease held by agent with this fencing token")
+        now = self._now()
+        if now >= lease.expires_at:
+            raise ValueError("lease has expired")
+        return record, lease, now
+
+    def renew(self, resource_id, agent_id, token, ttl):
+        """Extend an active lease by ``ttl`` seconds beyond its deadline.
+
+        The same agent and exact positive fencing token are required. The
+        lease must still be active at the clock reading. Returns a new frozen
+        Lease with unchanged token and strictly later ``expires_at``; old
+        snapshots are not mutated. Invalid or expired requests raise and do
+        not change state. TTL is validated before reading the clock.
+        """
+        # Check static arguments before any clock read or state mutation.
+        record = self._resource(resource_id)
+        self._validate_id(agent_id, "agent ID")
+        self._validate_token(token)
+        seconds = self._validate_ttl(ttl)
+        record, current, _ = self._authorized_lease(resource_id, agent_id, token)
+        expires_at = current.expires_at + seconds
+        if not math.isfinite(expires_at) or expires_at <= current.expires_at:
+            raise ValueError("ttl produces an invalid or unrepresentable deadline")
+        renewed = Lease(resource_id, agent_id, token, expires_at)
+        record["lease"] = renewed
+        return renewed
+
+    def release(self, resource_id, agent_id, token):
+        """Release an active lease held by the exact owner and fencing token.
+
+        Returns None. Expired, already released, foreign, and stale requests
+        raise ValueError without mutation. The last issued token is retained,
+        so the next acquisition always receives a larger token.
+        """
+        record, _, _ = self._authorized_lease(resource_id, agent_id, token)
+        record["lease"] = None
+
     def get_lease(self, resource_id):
         """Return the active immutable Lease, or None if absent/expired.
 
@@ -138,8 +192,8 @@ class LeaseRegistry:
     def is_expired(self, resource_id):
         """Return True iff the most recent lease exists and has expired.
 
-        A never-acquired resource is not considered expired. This read-only
-        check preserves the historical lease and fencing counter.
+        A never-acquired or explicitly released resource is not considered
+        expired. This read-only check preserves the fencing counter.
         """
         record = self._resource(resource_id)
         lease = record["lease"]
