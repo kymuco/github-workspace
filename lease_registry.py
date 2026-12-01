@@ -1,14 +1,18 @@
 """Exclusive, time-bounded resource leases with per-resource fencing tokens.
 
 This stage provides registration, acquisition, renewal, release, expiration,
-and read-only inspection. JSON persistence and distributed coordination are
-intentionally reserved for later stages.
+read-only inspection, and JSON persistence. Distributed coordination is not
+provided.
 
-Clock values and expiration timestamps use seconds on the same clock scale.
-The default clock is time.time (Unix seconds); tests can inject a callable.
+Clock values and persisted expiration timestamps are absolute seconds on the
+same clock scale. The default clock is time.time (Unix seconds). Injected clocks
+must use a compatible epoch and units before and after restoration: monotonic
+clocks with process-specific origins cannot safely be restored across runs.
+Clock rollback can prolong leases; this is not a distributed lock service.
 """
 
 from dataclasses import dataclass
+import json
 import math
 import time
 
@@ -202,3 +206,116 @@ class LeaseRegistry:
     def last_token(self, resource_id):
         """Return the highest token issued for this resource (0 if none)."""
         return self._resource(resource_id)["last_token"]
+
+    def to_json(self):
+        """Return deterministic, versioned JSON for the complete registry.
+
+        Format v1: {"version":1,"resources":[{"id":str,"last_token":int,
+        "lease":null|{"agent_id":str,"token":int,"expires_at":number}}, ...]}.
+        The resources array retains registration order. A released resource
+        has lease=null but retains its last_token; an expired lease is kept.
+        No clock is read, and absolute expiry timestamps are not rebased.
+        """
+        resources = []
+        for resource_id, record in self._resources.items():
+            lease = record["lease"]
+            lease_data = None if lease is None else {
+                "agent_id": lease.agent_id,
+                "token": lease.token,
+                "expires_at": lease.expires_at,
+            }
+            resources.append({
+                "id": resource_id,
+                "last_token": record["last_token"],
+                "lease": lease_data,
+            })
+        return json.dumps(
+            {"version": 1, "resources": resources},
+            ensure_ascii=True, separators=(",", ":"), allow_nan=False,
+        )
+
+    @classmethod
+    def from_json(cls, data, clock=None):
+        """Build a new registry from strictly validated version-1 JSON.
+
+        Raises TypeError for non-string input and TypeError for a noncallable
+        clock. Raises ValueError (including JSONDecodeError) for malformed,
+        duplicate-key, unsupported, or internally inconsistent data.
+        Restoration never reads the clock or drops expired lease snapshots.
+        The caller must provide a clock with the same absolute time basis as
+        the clock that originally issued the leases.
+        """
+        if not isinstance(data, str):
+            raise TypeError("JSON data must be a string")
+
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError(f"duplicate JSON key: {key!r}")
+                result[key] = value
+            return result
+
+        def invalid_constant(value):
+            raise ValueError(f"non-finite JSON constant: {value}")
+
+        parsed = json.loads(
+            data, object_pairs_hook=unique_object,
+            parse_constant=invalid_constant,
+        )
+        if not isinstance(parsed, dict) or set(parsed) != {"version", "resources"}:
+            raise ValueError("JSON root must contain exactly version and resources")
+        if type(parsed["version"]) is not int or parsed["version"] != 1:
+            raise ValueError("unsupported JSON version")
+        items = parsed["resources"]
+        if not isinstance(items, list):
+            raise ValueError("resources must be an array")
+
+        registry = cls(clock=clock)
+        restored = {}
+        for entry in items:
+            if not isinstance(entry, dict) or set(entry) != {
+                "id", "last_token", "lease"
+            }:
+                raise ValueError("each resource requires id, last_token, lease")
+            resource_id = entry["id"]
+            cls._validate_id(resource_id, "resource ID")
+            if resource_id in restored:
+                raise ValueError(f"duplicate resource ID: {resource_id!r}")
+            last_token = entry["last_token"]
+            if type(last_token) is not int or last_token < 0:
+                raise ValueError("last_token must be a nonnegative integer")
+            lease_data = entry["lease"]
+            lease = None
+            if lease_data is not None:
+                if not isinstance(lease_data, dict) or set(lease_data) != {
+                    "agent_id", "token", "expires_at"
+                }:
+                    raise ValueError("lease requires agent_id, token, expires_at")
+                agent_id = lease_data["agent_id"]
+                cls._validate_id(agent_id, "agent ID")
+                token = lease_data["token"]
+                if type(token) is not int or token <= 0 or token != last_token:
+                    raise ValueError("lease token must equal positive last_token")
+                deadline = lease_data["expires_at"]
+                if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+                    raise ValueError("expires_at must be a finite number")
+                try:
+                    deadline = float(deadline)
+                except OverflowError as exc:
+                    raise ValueError("expires_at must be finite") from exc
+                if not math.isfinite(deadline):
+                    raise ValueError("expires_at must be finite")
+                lease = Lease(resource_id, agent_id, token, deadline)
+            restored[resource_id] = {"last_token": last_token, "lease": lease}
+        registry._resources = restored
+        return registry
+
+    def load_json(self, data):
+        """Atomically replace this registry from validated JSON.
+
+        Retains the existing injected clock. On any validation failure the
+        existing resource records, leases, and counters remain unchanged.
+        """
+        candidate = type(self).from_json(data, clock=self._clock)
+        self._resources = candidate._resources

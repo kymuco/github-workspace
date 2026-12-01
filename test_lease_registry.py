@@ -1,5 +1,6 @@
 """Deterministic unit tests for registration, exclusive leases, and fencing."""
 
+import json
 import unittest
 from dataclasses import FrozenInstanceError
 
@@ -574,6 +575,348 @@ class LeaseLifecycleTests(unittest.TestCase):
             self.acquire("yuki")
         self.clock.now = 120
         self.assertEqual(self.acquire("yuki").token, 2)
+
+
+class LeasePersistenceTests(unittest.TestCase):
+    """JSON v1 round-trip and strict atomic restoration, using injected time."""
+
+    def setUp(self):
+        self.clock = FakeClock()
+        self.registry = LeaseRegistry(self.clock)
+        self.registry.register_resource("gpu")
+
+    def payload(self, resources=None, version=1):
+        if resources is None:
+            resources = []
+        return json.dumps({"version": version, "resources": resources})
+
+    def entry(self, resource_id="gpu", last_token=0, lease=None):
+        return {"id": resource_id, "last_token": last_token, "lease": lease}
+
+    def lease_data(self, agent_id="ragna", token=1, expires_at=110.0):
+        return {"agent_id": agent_id, "token": token, "expires_at": expires_at}
+
+    def test_empty_registry_roundtrip(self):
+        empty = LeaseRegistry(self.clock)
+        encoded = empty.to_json()
+        self.assertEqual(encoded, '{"version":1,"resources":[]}')
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertEqual(restored._resources, {})
+        self.assertEqual(restored.to_json(), encoded)
+
+    def test_unacquired_resource_roundtrip(self):
+        encoded = self.registry.to_json()
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertEqual(restored.last_token("gpu"), 0)
+        self.assertIsNone(restored.get_lease("gpu"))
+        self.assertFalse(restored.is_expired("gpu"))
+        self.assertEqual(restored.acquire("gpu", "yuki", 1).token, 1)
+
+    def test_active_lease_roundtrip_preserves_owner_deadline_token(self):
+        original = self.registry.acquire("gpu", "ragna", 10)
+        before = self.clock.calls
+        encoded = self.registry.to_json()
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertEqual(self.clock.calls, before)
+        self.assertEqual(restored.get_lease("gpu"), original)
+        self.assertEqual(restored.last_token("gpu"), 1)
+        self.assertEqual(restored.to_json(), encoded)
+
+    def test_registration_order_and_case_sensitive_ids(self):
+        self.registry.register_resource("GPU")
+        self.registry.register_resource("space name")
+        encoded = self.registry.to_json()
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertEqual(list(restored._resources), ["gpu", "GPU", "space name"])
+        self.assertEqual(restored.to_json(), encoded)
+
+    def test_unicode_and_escaped_ids(self):
+        resource = "ресурс\n\\gpu"
+        agent = "Юки\t\\agent"
+        self.registry.register_resource(resource)
+        lease = self.registry.acquire(resource, agent, 3)
+        encoded = self.registry.to_json()
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertEqual(restored.get_lease(resource), lease)
+        self.assertEqual(restored.to_json(), encoded)
+
+    def test_deterministic_serialization_without_clock_reads(self):
+        self.registry.acquire("gpu", "ragna", 10)
+        before = self.clock.calls
+        one = self.registry.to_json()
+        two = self.registry.to_json()
+        self.assertEqual(one, two)
+        self.assertEqual(self.clock.calls, before)
+        self.assertEqual(list(json.loads(one)), ["version", "resources"])
+
+    def test_released_lease_roundtrip_keeps_counter(self):
+        first = self.registry.acquire("gpu", "ragna", 10)
+        self.registry.release("gpu", "ragna", first.token)
+        encoded = self.registry.to_json()
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertIsNone(restored.get_lease("gpu"))
+        self.assertFalse(restored.is_expired("gpu"))
+        self.assertEqual(restored.last_token("gpu"), 1)
+        self.assertEqual(restored.acquire("gpu", "yuki", 5).token, 2)
+
+    def test_expired_lease_roundtrip_keeps_history(self):
+        first = self.registry.acquire("gpu", "ragna", 10)
+        self.clock.now = 111
+        encoded = self.registry.to_json()
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertTrue(restored.is_expired("gpu"))
+        self.assertIsNone(restored.get_lease("gpu"))
+        self.assertEqual(restored._resources["gpu"]["lease"], first)
+        self.assertEqual(restored.acquire("gpu", "yuki", 5).token, 2)
+
+    def test_exact_expiration_boundary_after_restore(self):
+        self.registry.acquire("gpu", "ragna", 10)
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=self.clock)
+        self.clock.now = 110
+        self.assertTrue(restored.is_expired("gpu"))
+        self.assertEqual(restored.acquire("gpu", "yuki", 5).token, 2)
+
+    def test_active_lease_remains_exclusive_after_restore(self):
+        self.registry.acquire("gpu", "ragna", 10)
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=self.clock)
+        with self.assertRaises(ValueError):
+            restored.acquire("gpu", "yuki", 10)
+        self.assertEqual(restored.last_token("gpu"), 1)
+
+    def test_renew_after_restore_keeps_token(self):
+        first = self.registry.acquire("gpu", "ragna", 10)
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=self.clock)
+        renewed = restored.renew("gpu", "ragna", first.token, 5)
+        self.assertEqual((renewed.token, renewed.expires_at), (1, 115))
+        self.assertEqual(restored.last_token("gpu"), 1)
+
+    def test_release_after_restore_then_new_agent(self):
+        first = self.registry.acquire("gpu", "ragna", 10)
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=self.clock)
+        restored.release("gpu", "ragna", first.token)
+        new = restored.acquire("gpu", "yuki", 5)
+        self.assertEqual((new.agent_id, new.token), ("yuki", 2))
+
+    def test_stale_token_rejected_after_restore(self):
+        old = self.registry.acquire("gpu", "ragna", 1)
+        self.clock.now = 101
+        new = self.registry.acquire("gpu", "ragna", 5)
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=self.clock)
+        for operation in (
+            lambda: restored.release("gpu", "ragna", old.token),
+            lambda: restored.renew("gpu", "ragna", old.token, 1),
+        ):
+            with self.assertRaises(ValueError):
+                operation()
+        self.assertEqual(restored.get_lease("gpu"), new)
+
+    def test_multiple_resources_mixed_active_released_expired(self):
+        for resource in ("cpu", "disk", "unused"):
+            self.registry.register_resource(resource)
+        self.registry.acquire("gpu", "ragna", 20)
+        expired = self.registry.acquire("cpu", "yuki", 1)
+        released = self.registry.acquire("disk", "agent", 20)
+        self.registry.release("disk", "agent", released.token)
+        self.clock.now = 102
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=self.clock)
+        self.assertEqual(list(restored._resources), ["gpu", "cpu", "disk", "unused"])
+        self.assertEqual(restored.get_lease("gpu").agent_id, "ragna")
+        self.assertTrue(restored.is_expired("cpu"))
+        self.assertEqual(restored._resources["cpu"]["lease"], expired)
+        self.assertIsNone(restored.get_lease("disk"))
+        self.assertIsNone(restored.get_lease("unused"))
+        self.assertEqual([restored.last_token(x) for x in ("gpu", "cpu", "disk", "unused")], [1, 1, 1, 0])
+        self.assertEqual(restored.acquire("cpu", "other", 2).token, 2)
+        self.assertEqual(restored.acquire("disk", "other", 2).token, 2)
+
+    def test_many_tokens_survive_roundtrip(self):
+        for _ in range(20):
+            lease = self.registry.acquire("gpu", "ragna", 1)
+            self.registry.release("gpu", "ragna", lease.token)
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=self.clock)
+        self.assertEqual(restored.last_token("gpu"), 20)
+        self.assertEqual(restored.acquire("gpu", "yuki", 1).token, 21)
+
+    def test_negative_absolute_clock_domain(self):
+        negative_clock = FakeClock(-100)
+        registry = LeaseRegistry(negative_clock)
+        registry.register_resource("gpu")
+        lease = registry.acquire("gpu", "ragna", 5)
+        restored = LeaseRegistry.from_json(registry.to_json(), clock=negative_clock)
+        self.assertEqual(restored.get_lease("gpu"), lease)
+        negative_clock.now = -95
+        self.assertTrue(restored.is_expired("gpu"))
+
+    def test_clock_domain_mismatch_changes_expiration(self):
+        self.registry.acquire("gpu", "ragna", 10)
+        different_clock = FakeClock(1000)
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=different_clock)
+        self.assertTrue(restored.is_expired("gpu"))
+        self.assertEqual(restored.acquire("gpu", "yuki", 5).token, 2)
+
+    def test_load_json_replaces_registry_and_preserves_clock(self):
+        other = LeaseRegistry(self.clock)
+        other.register_resource("cpu")
+        other.acquire("cpu", "yuki", 3)
+        self.registry.acquire("gpu", "ragna", 10)
+        self.assertIsNone(self.registry.load_json(other.to_json()))
+        self.assertIs(self.registry._clock, self.clock)
+        self.assertEqual(list(self.registry._resources), ["cpu"])
+        self.assertEqual(self.registry.get_lease("cpu").agent_id, "yuki")
+        with self.assertRaises(KeyError):
+            self.registry.last_token("gpu")
+
+    def test_load_empty_clears_registry(self):
+        self.registry.acquire("gpu", "ragna", 10)
+        self.registry.load_json(self.payload())
+        self.assertEqual(self.registry._resources, {})
+
+    def test_load_invalid_json_preserves_original_identity_and_state(self):
+        old = self.registry.acquire("gpu", "ragna", 10)
+        old_resources = self.registry._resources
+        before = self.registry.to_json()
+        for invalid in ('{', 'null', '{"version":2,"resources":[]}',
+                        self.payload([self.entry("x"), self.entry("x")]),
+                        self.payload([self.entry("x", 0, self.lease_data())])):
+            with self.subTest(invalid=invalid[:60]), self.assertRaises(ValueError):
+                self.registry.load_json(invalid)
+            self.assertIs(self.registry._resources, old_resources)
+            self.assertEqual(self.registry.to_json(), before)
+            self.assertIs(self.registry._resources["gpu"]["lease"], old)
+
+    def test_invalid_json_syntax_and_trailing_data(self):
+        for data in ('', '{', '[', '{"version":1,', 'not json',
+                     self.payload() + ' trailing', '{"version":1,"resources":[],}'):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(data, clock=self.clock)
+
+    def test_reject_non_object_root(self):
+        for value in (None, [], 1, "hello", True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(json.dumps(value), clock=self.clock)
+
+    def test_reject_invalid_version_and_extra_root_keys(self):
+        for value in (0, 2, -1, True, 1.0, "1", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(self.payload(version=value), clock=self.clock)
+        for data in ('{"resources":[]}', '{"version":1}',
+                     '{"version":1,"resources":[],"extra":0}'):
+            with self.assertRaises(ValueError):
+                LeaseRegistry.from_json(data, clock=self.clock)
+
+    def test_reject_non_array_resources(self):
+        for value in (None, {}, 2, True, "gpu"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(json.dumps({"version":1,"resources":value}), clock=self.clock)
+
+    def test_reject_invalid_resource_entry_structure(self):
+        for entry in (None, [], "gpu", 1, {}, {"id":"gpu"},
+                      {"id":"gpu","last_token":0},
+                      {"id":"gpu","last_token":0,"lease":None,"extra":1}):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(self.payload([entry]), clock=self.clock)
+
+    def test_reject_duplicate_resource_ids(self):
+        with self.assertRaises(ValueError):
+            LeaseRegistry.from_json(self.payload([self.entry("gpu"), self.entry("gpu")]), clock=self.clock)
+
+    def test_reject_duplicate_json_object_keys_at_all_levels(self):
+        cases = (
+            '{"version":1,"version":1,"resources":[]}',
+            '{"version":1,"resources":[],"resources":[]}',
+            '{"version":1,"resources":[{"id":"gpu","id":"gpu","last_token":0,"lease":null}]}',
+            '{"version":1,"resources":[{"id":"gpu","last_token":1,"lease":{"agent_id":"a","token":1,"token":1,"expires_at":110}}]}',
+        )
+        for data in cases:
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(data, clock=self.clock)
+
+    def test_reject_invalid_resource_ids(self):
+        for value in (None, True, 1, 3.5, [], {}):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                LeaseRegistry.from_json(self.payload([self.entry(value)]), clock=self.clock)
+        for value in ("", " \t"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(self.payload([self.entry(value)]), clock=self.clock)
+
+    def test_reject_invalid_last_token(self):
+        for token in (None, True, False, -1, 1.0, "1", [], {}):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(self.payload([self.entry(last_token=token)]), clock=self.clock)
+
+    def test_reject_lease_when_counter_zero(self):
+        with self.assertRaises(ValueError):
+            LeaseRegistry.from_json(self.payload([self.entry(last_token=0, lease=self.lease_data())]), clock=self.clock)
+
+    def test_reject_lease_token_mismatch(self):
+        for token in (0, -1, 2, True, 1.0, "1"):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(self.payload([self.entry(last_token=1, lease=self.lease_data(token=token))]), clock=self.clock)
+
+    def test_reject_bad_lease_structure(self):
+        for lease in ({}, [], 3, "lease",
+                      {"agent_id":"a","token":1},
+                      {"agent_id":"a","token":1,"expires_at":110,"extra":0}):
+            with self.subTest(lease=lease), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(self.payload([self.entry(last_token=1, lease=lease)]), clock=self.clock)
+
+    def test_reject_bad_agent_ids(self):
+        for value in (None, True, 2, [], {}):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                LeaseRegistry.from_json(self.payload([self.entry(last_token=1, lease=self.lease_data(agent_id=value))]), clock=self.clock)
+        for value in ("", " \t"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(self.payload([self.entry(last_token=1, lease=self.lease_data(agent_id=value))]), clock=self.clock)
+
+    def test_reject_invalid_deadlines(self):
+        for deadline in (None, True, False, "110", [], {}, float("nan"),
+                         float("inf"), -float("inf"), 10 ** 500):
+            with self.subTest(deadline=str(deadline)[:30]), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(self.payload([self.entry(last_token=1, lease=self.lease_data(expires_at=deadline))]), clock=self.clock)
+
+    def test_reject_nonfinite_json_constants(self):
+        for value in ("NaN", "Infinity", "-Infinity", "1e9999"):
+            data = '{"version":1,"resources":[{"id":"gpu","last_token":1,"lease":{"agent_id":"a","token":1,"expires_at":' + value + '}}]}'
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LeaseRegistry.from_json(data, clock=self.clock)
+
+    def test_reject_non_string_json_inputs(self):
+        for data in (None, b'{"version":1,"resources":[]}', [], {}, 1):
+            with self.subTest(data=type(data).__name__), self.assertRaises(TypeError):
+                LeaseRegistry.from_json(data, clock=self.clock)
+
+    def test_reject_noncallable_clock(self):
+        with self.assertRaises(TypeError):
+            LeaseRegistry.from_json(self.payload(), clock=42)
+
+    def test_restoration_does_not_read_clock(self):
+        first = self.registry.acquire("gpu", "ragna", 10)
+        before = self.clock.calls
+        restored = LeaseRegistry.from_json(self.registry.to_json(), clock=self.clock)
+        self.assertEqual(self.clock.calls, before)
+        self.assertEqual(restored._resources["gpu"]["lease"], first)
+
+    def test_load_json_clock_error_does_not_mutate(self):
+        old = self.registry.acquire("gpu", "ragna", 10)
+        self.clock.now = float("nan")
+        self.registry.load_json(self.payload([self.entry("cpu")]))
+        self.assertEqual(list(self.registry._resources), ["cpu"])
+        self.assertEqual(self.registry.last_token("cpu"), 0)
+        self.assertEqual(old.token, 1)
+
+    def test_no_code_execution_from_json(self):
+        malicious_id = '__import__("os").system("echo unsafe")'
+        encoded = self.payload([self.entry(malicious_id)])
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertEqual(list(restored._resources), [malicious_id])
+        self.assertEqual(json.loads(restored.to_json()), json.loads(encoded))
+
+    def test_large_fencing_counter_restores_exactly(self):
+        large = 10 ** 40
+        encoded = self.payload([self.entry(last_token=large)])
+        restored = LeaseRegistry.from_json(encoded, clock=self.clock)
+        self.assertEqual(restored.last_token("gpu"), large)
+        self.assertEqual(restored.acquire("gpu", "ragna", 1).token, large + 1)
 
 
 if __name__ == "__main__":
