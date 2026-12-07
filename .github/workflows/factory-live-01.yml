@@ -1,0 +1,28 @@
+name: factory-live-01
+on:
+  push:
+    branches:
+      - 'fixture/factory-live-01'
+      - 'agentrelay/**'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest -v test_factory_live_01
+      - name: Require all fixed tests on integrated branch
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import unittest
+          if Path('factory_demo/report.py').exists():
+              suite = unittest.defaultTestLoader.loadTestsFromName('test_factory_live_01')
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.wasSuccessful() or result.skipped or result.testsRun != 6:
+                  raise SystemExit(1)
+          PY
