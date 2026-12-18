@@ -3,6 +3,16 @@ from . import Graph, Task, Status, execute
 
 
 class GraphTests(unittest.TestCase):
+    def test_invalid_task_entry(self):
+        with self.assertRaises(ValueError):
+            Graph([None])
+
+    def test_unexpected_handler(self):
+        calls = []
+        with self.assertRaises(ValueError):
+            execute(Graph([Task("a")]), {"a": calls.append, "typo": calls.append})
+        self.assertEqual(calls, [])
+
     def test_order(self):
         tasks = [Task("z", ("a", "b")), Task("b"), Task("a")]
         self.assertEqual(Graph(tasks).order, ("a", "b", "z"))
