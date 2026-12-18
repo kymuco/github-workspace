@@ -40,6 +40,9 @@ class Report:
 
 def execute(graph: Graph, handlers: Mapping[str, Callable]) -> Report:
     handlers = dict(handlers)
+    unexpected = handlers.keys() - set(graph.order)
+    if unexpected:
+        raise ValueError(f"Unexpected handlers: {sorted(map(repr, unexpected))}")
     missing = set(graph.order) - handlers.keys()
     if missing:
         raise ValueError(f"Missing handlers: {sorted(missing)}")
