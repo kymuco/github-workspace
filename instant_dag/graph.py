@@ -27,6 +27,8 @@ class Graph:
     def __init__(self, tasks: Iterable[Task]):
         self._tasks = {}
         for task in tasks:
+            if not isinstance(task, Task):
+                raise ValueError("Graph entries must be Task instances")
             if task.name in self._tasks:
                 raise ValueError(f"Duplicate task: {task.name}")
             self._tasks[task.name] = task
